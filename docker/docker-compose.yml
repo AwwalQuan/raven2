@@ -1,0 +1,91 @@
+services:
+  roscore:
+    image: ros:noetic-ros-base
+    container_name: raven2_roscore
+    command: roscore
+    ports:
+      - "11311:11311"
+    networks:
+      - default
+
+  robot:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.robot
+    container_name: raven2_robot
+    depends_on:
+      - roscore
+    ports:
+      - "36000:36000/udp"
+    volumes:
+      - ../:/catkin_ws/src/raven_2:ro
+      - robot_keys:/etc/raven2
+    environment:
+      - ROS_MASTER_URI=http://roscore:11311
+      - ROBOT_ROLE=ROBOT_CONTROLLER
+      - RAVEN_TEST_MODE=1
+    command: >
+      bash -c "
+        source /opt/ros/noetic/setup.bash &&
+        source /catkin_ws/devel/setup.bash &&
+        sleep 2 &&
+        rosrun raven_2 r2_control
+      "
+    healthcheck:
+      test: ["CMD", "netstat", "-an", "|", "grep", "36000"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  console:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.console
+    container_name: raven2_console
+    depends_on:
+      - robot
+      - roscore
+    volumes:
+      - ../test:/console/test:ro
+      - console_keys:/etc/raven2/console
+    environment:
+      - ROBOT_IP=robot
+      - ROBOT_PORT=36000
+      - CONSOLE_ROLE=CONSOLE
+    command: >
+      bash -c "
+        sleep 5 &&
+        echo '=== Test 1: Unauthenticated Packets (should fail) ===' &&
+        python3 /console/test/mock_console.py robot 36000 unauthenticated &&
+        sleep 2 &&
+        echo '' &&
+        echo '=== Test 2: Authenticated Packets (should succeed) ===' &&
+        python3 /console/test/mock_console.py robot 36000 authenticated
+      "
+
+  test_runner:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.console
+    container_name: raven2_tests
+    depends_on:
+      - robot
+      - console
+      - roscore
+    volumes:
+      - ../test:/console/test:ro
+    environment:
+      - ROBOT_IP=robot
+      - ROBOT_PORT=36000
+    command: >
+      bash -c "
+        sleep 10 &&
+        cd /console/test &&
+        ./run_all_tests.sh
+      "
+
+volumes:
+  robot_keys:
+    driver: local
+  console_keys:
+    driver: local

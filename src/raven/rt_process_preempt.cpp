@@ -121,6 +121,20 @@ int initialize_rt_memory_pool() {
   int i, page_size;
   char *buffer;
 
+  // Check if we're in test mode (skip memory locking)
+  const char* test_mode = getenv("RAVEN_TEST_MODE");
+  if (test_mode && (strcmp(test_mode, "1") == 0 || strcmp(test_mode, "true") == 0 || strcmp(test_mode, "TRUE") == 0)) {
+    log_msg("TEST MODE: Skipping memory locking (mlockall)");
+    // Still initialize memory pool but without locking
+    page_size = sysconf(_SC_PAGESIZE);
+    buffer = (char *)malloc(POOLSIZE);
+    for (i = 0; i < POOLSIZE; i += page_size) {
+      buffer[i] = 0;
+    }
+    free(buffer);
+    return 0;
+  }
+
   // Now lock all current and future pages from preventing of being paged
   if (mlockall(MCL_CURRENT | MCL_FUTURE)) {
     perror("mlockall failed:");
@@ -167,13 +181,19 @@ static void *rt_process(void *) {
   //   }
 
   // set thread priority and stuff
-  sched_param param;  // process / thread priority settings
-  param.sched_priority = 96;
-  log_msg("Using realtime, priority: %d", param.sched_priority);
-  int ret = pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
-  if (ret != 0) {
-    perror("pthread_setscheduler failed");
-    exit(-1);
+  // Skip real-time scheduling in test mode
+  const char* test_mode_rt = getenv("RAVEN_TEST_MODE");
+  if (!test_mode_rt || (strcmp(test_mode_rt, "1") != 0 && strcmp(test_mode_rt, "true") != 0 && strcmp(test_mode_rt, "TRUE") != 0)) {
+    sched_param param;  // process / thread priority settings
+    param.sched_priority = 96;
+    log_msg("Using realtime, priority: %d", param.sched_priority);
+    int ret = pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
+    if (ret != 0) {
+      perror("pthread_setscheduler failed");
+      exit(-1);
+    }
+  } else {
+    log_msg("TEST MODE: Skipping real-time scheduling");
   }
 
   currParams.runlevel = STOP;
@@ -287,10 +307,25 @@ static void *rt_process(void *) {
 * Initializes USB boards.
 */
 int init_module() {
+  // Check if we're in test mode (no USB required) FIRST
+  const char* test_mode = getenv("RAVEN_TEST_MODE");
+  if (test_mode && (strcmp(test_mode, "1") == 0 || strcmp(test_mode, "true") == 0 || strcmp(test_mode, "TRUE") == 0)) {
+    log_msg("TEST MODE: Skipping USB initialization");
+    // Set NUM_MECH to 2 for testing (simulate two arms)
+    NUM_MECH = 2;
+    device0.mech[0].type = GREEN_ARM;
+    device0.mech[1].type = GOLD_ARM;
+    // Initialize Local_io datastructs.
+    log_msg("Initializing Local I/O...");
+    initLocalioData();
+    return 0;
+  }
+
   log_msg("Initializing USB I/O...");
 
   // Initiailze USB Board
-  if (USBInit(&device0) == FALSE) {
+  int usb_result = USBInit(&device0);
+  if (usb_result == FALSE || usb_result == 0) {
     err_msg("\nERROR: Could not init USB. Boards on?");
     return STARTUP_ERROR;
   }

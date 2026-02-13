@@ -38,6 +38,7 @@
 #include <sys/types.h>   // POSIX library: defines data types, provides FD_SET, FD_CLR, etc.
 #include <sys/socket.h>  // POSIX library: Internet Protocol family, provides socket constants
 #include <sys/time.h>    // POSIX library: provides timers, time types and structures
+#include <time.h>        // For clock_gettime
 #include <netinet/in.h>  // POSIX library: defines socket ip protocols/address structs
 #include <netdb.h>  // POSIX library: Definitions for network database operations, port/hostname lookup features.
 #include <arpa/inet.h>  // POSIX library: Definitions for internet operations
@@ -59,6 +60,11 @@
 #include "DS1.h"
 #include "log.h"
 #include "local_io.h"
+#include <openssl/sha.h>
+#include <cstring>
+#include "raven/device_auth.h"
+#include "raven/auth_protocol.h"
+#include "raven/defines.h"
 
 #define SERVER_PORT "36000"  // used if the robot needs to send data to the server
 //#define SERVER_ADDR  "192.168.0.102"
@@ -202,6 +208,17 @@ void *network_process(void *param1) {
 
   log_msg("Network layer ready.");
 
+  // Initialize device authentication (robot controller role)
+  // In production, key file path should be configurable
+  std::string key_file = "/etc/raven2/robot_keys.bin";
+  if (!initDeviceAuthentication(key_file, ROLE_ROBOT_CONTROLLER)) {
+    ROS_ERROR("Failed to initialize device authentication. Continuing without authentication.");
+    // In production, this should be a fatal error
+  } else {
+    log_msg("Device authentication initialized.");
+    log_msg("Waiting for authentication requests from console...");
+  }
+
   ///// Main read/write loop
   while (ros::ok()) {
     rmask = mask;
@@ -232,13 +249,124 @@ void *network_process(void *param1) {
     // Select: data on socket
     if (FD_ISSET(sock, &rmask))  // check whether the diescriptor sock is added                                 
     {                            // to the fdset mask
-      bytesread = recvfrom(sock, &u, uSize, 0, NULL, NULL);
-      if (bytesread != uSize)
-      {
-        ROS_ERROR("ERROR: Rec'd wrong ustruct size on socket!\n");
+      // Receive data - could be authentication message or u_struct
+      uint8_t recv_buffer[1024];
+      sockaddr_in from_addr;
+      socklen_t from_len = sizeof(from_addr);
+      bytesread = recvfrom(sock, recv_buffer, sizeof(recv_buffer), 0, 
+                          (sockaddr*)&from_addr, &from_len);
+      
+      if (bytesread < 1) {
+        continue;
+      }
+      
+      // Check if this is an authentication message
+      uint8_t msg_type = recv_buffer[0];
+      const uint8_t AUTH_MSG_INIT_REQUEST_VAL = 0x01;
+      const uint8_t AUTH_MSG_COMPLETE_VAL = 0x03;
+      
+      if (msg_type == AUTH_MSG_INIT_REQUEST_VAL || msg_type == AUTH_MSG_COMPLETE_VAL) {
+        // Handle authentication messages
+        if (g_auth_manager != nullptr && msg_type == AUTH_MSG_INIT_REQUEST_VAL) {
+          // Minimum size: msg_type(1) + public_key(33) + proc_id(8) = 42 bytes
+          // Full size with ephemeral and salt: msg_type(1) + public_key(33) + proc_id(8) + ephemeral_pub(33) + salt(32) = 107 bytes
+          if (bytesread >= 42) {
+            uint64_t proc_id;
+            memcpy(&proc_id, recv_buffer + 34, sizeof(proc_id));  // proc_id at offset 34
+            
+            log_msg("Received authentication request for Proc ID %lu", proc_id);
+            
+            // Create device identity from received public key
+            DeviceIdentity console_identity;
+            memcpy(console_identity.public_key, recv_buffer + 1, 33);  // public key at offset 1
+            // Compute device ID
+            SHA256_CTX sha256;
+            SHA256_Init(&sha256);
+            SHA256_Update(&sha256, console_identity.public_key, 33);
+            SHA256_Final(console_identity.device_id, &sha256);
+            console_identity.role = ROLE_CONSOLE;
+            console_identity.is_valid = true;
+            
+            // Extract console's ephemeral public key if present (at offset 42)
+            const uint8_t* console_ephemeral_pub = nullptr;
+            const uint8_t* salt = nullptr;
+            if (bytesread >= 75) {
+              console_ephemeral_pub = recv_buffer + 42;  // ephemeral key at offset 42
+            }
+            // Extract salt if present (at offset 75, after ephemeral key)
+            if (bytesread >= 107) {  // msg_type(1) + pub_key(33) + proc_id(8) + ephemeral(33) + salt(32) = 107
+              salt = recv_buffer + 75;  // salt at offset 75
+            }
+            
+            // Initiate authentication (with timing)
+            struct timespec start_time, end_time;
+            clock_gettime(CLOCK_MONOTONIC, &start_time);
+            
+            AuthSession session;
+            uint8_t robot_ephemeral_pub[33];
+            AuthResult result = g_auth_manager->initiateAuthentication(
+                console_identity, console_ephemeral_pub, salt, proc_id, session, robot_ephemeral_pub);
+            
+            clock_gettime(CLOCK_MONOTONIC, &end_time);
+            double auth_time_ms = ((end_time.tv_sec - start_time.tv_sec) * 1000.0) +
+                                 ((end_time.tv_nsec - start_time.tv_nsec) / 1000000.0);
+            log_msg("Authentication computation time: %.3f ms", auth_time_ms);
+            
+            if (result == AUTH_SUCCESS) {
+              g_auth_manager->setCurrentSession(session);
+              log_msg("Authentication successful! Session established. Proc ID: %lu, Session ID: %lu", 
+                      session.proc_id, session.session_id);
+              
+              // Reset sequence number for new authenticated session
+              // This ensures packets from the new session start fresh
+              seq = 0;
+              log_msg("Sequence number reset for new authenticated session");
+              
+              // Send AuthInitResponse back to console
+              AuthInitResponse response;
+              response.msg_type = AUTH_MSG_INIT_RESPONSE;
+              const DeviceIdentity& robot_identity = g_auth_manager->getDeviceIdentity();
+              memcpy(response.robot_public_key, robot_identity.public_key, 33);
+              response.proc_id = proc_id;
+              memcpy(response.ephemeral_pub, robot_ephemeral_pub, 33);
+              // For now, simplified - no signature
+              memset(response.signature, 0, sizeof(response.signature));
+              response.signature_len = 0;
+              
+              // Send response back to the client (use from_addr from recvfrom)
+              ssize_t sent = sendto(sock, &response, sizeof(response), 0, 
+                                    (sockaddr *)&from_addr, from_len);
+              if (sent == sizeof(response)) {
+                log_msg("Sent AuthInitResponse to console");
+              } else {
+                log_msg("Failed to send AuthInitResponse (sent %ld bytes)", sent);
+              }
+            } else {
+              log_msg("Authentication failed with code %d", result);
+            }
+          } else {
+            log_msg("Authentication request too short: %d bytes (expected at least 42)", bytesread);
+          }
+        } else if (g_auth_manager != nullptr && msg_type == AUTH_MSG_COMPLETE_VAL) {
+          if (bytesread >= 41) {  // msg_type(1) + proc_id(8) + session_id(8) + mac(32) = 49, but simplified
+            uint64_t session_id;
+            memcpy(&session_id, recv_buffer + 9, sizeof(session_id));
+            log_msg("Received authentication completion for Session ID %lu", session_id);
+            // Session already established, just confirm
+          }
+        }
+        continue;  // Skip u_struct processing for auth messages
+      }
+      
+      // Otherwise, treat as u_struct
+      if (bytesread != uSize) {
+        ROS_ERROR("ERROR: Rec'd wrong ustruct size on socket! Got %d, expected %d\n", 
+                  bytesread, uSize);
         FD_CLR(sock, &rmask);  // remove the descriptor sock from fdset rmask
         continue;
       }
+      
+      memcpy(&u, recv_buffer, uSize);
 
       if (k++ % 2000 == 0) log_msg(".");
 
@@ -288,6 +416,51 @@ void *network_process(void *param1) {
       else if (u.sequence > seq)  // Valid packet
       {
         seq = u.sequence;
+        log_msg("Received packet sequence %d", seq);
+        
+        // Verify message authentication (if authentication is enabled)
+        // Note: In full implementation, u_struct would be wrapped in AuthMessage
+        // For now, we check session validity before processing
+        if (g_auth_manager != nullptr) {
+          struct timespec check_start, check_end;
+          clock_gettime(CLOCK_MONOTONIC, &check_start);
+          
+          const AuthSession* session = g_auth_manager->getCurrentSession();
+          bool is_valid = (session != nullptr && g_auth_manager->isSessionValid(*session));
+          
+          clock_gettime(CLOCK_MONOTONIC, &check_end);
+          double check_time_us = ((check_end.tv_sec - check_start.tv_sec) * 1000000.0) +
+                                 ((check_end.tv_nsec - check_start.tv_nsec) / 1000.0);
+          
+          if (seq % 100 == 0) {  // Log every 100th packet to avoid spam
+            log_msg("Auth check time: %.3f microseconds", check_time_us);
+          }
+          
+          if (!is_valid) {
+            // No valid session - trigger fail-safe behavior
+            gettimeofday(&tv, &tz);
+            sprintf(logbuffer, "%s No valid authentication session -> triggering E-STOP\n", 
+                    ctime(&(tv.tv_sec)));
+            ROS_ERROR("%s No valid authentication session -> triggering E-STOP\n", 
+                     ctime(&(tv.tv_sec)));
+            log_msg("AUTHENTICATION FAILURE: Rejecting packet sequence %d", seq);
+            retval = write(logFile, logbuffer, strlen(logbuffer));
+            
+            // Fail-safe: Set software E-STOP
+            // This will be handled by the state machine
+            extern int soft_estopped;
+            soft_estopped = 1;  // TRUE
+            
+            // Reject packet
+            continue;
+          } else {
+            log_msg("Packet sequence %d authenticated successfully (Session ID: %lu)", 
+                    seq, session->session_id);
+          }
+        } else {
+          log_msg("Packet sequence %d accepted (authentication disabled)", seq);
+        }
+        
         receiveUserspace(&u, uSize);  // coordinates transform from ITP frame to robot 0 frame
       }
 

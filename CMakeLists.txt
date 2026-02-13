@@ -15,6 +15,7 @@ find_package(catkin REQUIRED COMPONENTS
 )
 
 find_package(Eigen3 REQUIRED)
+find_package(OpenSSL REQUIRED)
 
 add_message_files(
   DIRECTORY msg
@@ -46,6 +47,7 @@ endif()
 
 set(r2_control_sources
   src/raven/console_process.cpp
+  src/raven/device_auth.cpp
   src/raven/dof.cpp
   src/raven/fwd_cable_coupling.cpp
   src/raven/get_USB_packet.cpp
@@ -79,4 +81,5 @@ set(r2_control_sources
 
 add_executable(r2_control ${r2_control_sources})
 add_dependencies(r2_control ${${PROJECT_NAME}_EXPORTED_TARGETS})
-target_link_libraries(r2_control ${catkin_LIBRARIES})
+target_link_libraries(r2_control ${catkin_LIBRARIES} ${OPENSSL_LIBRARIES})
+target_include_directories(r2_control PRIVATE ${OPENSSL_INCLUDE_DIR})

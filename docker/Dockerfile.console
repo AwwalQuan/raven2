@@ -1,0 +1,33 @@
+# Dockerfile for Mock Console (for testing)
+FROM ubuntu:20.04
+
+# Avoid interactive prompts
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install dependencies
+RUN apt-get update && apt-get install -y \
+    python3 \
+    python3-pip \
+    libssl-dev \
+    openssl \
+    netcat \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Python dependencies
+RUN pip3 install cryptography pyopenssl
+
+# Create console directory
+WORKDIR /console
+
+# Copy test scripts
+COPY test/ /console/test/
+COPY docker/console_entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+# Create directory for console keys
+RUN mkdir -p /etc/raven2/console && \
+    chmod 755 /etc/raven2/console
+
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["python3", "/console/test/mock_console.py"]
+
